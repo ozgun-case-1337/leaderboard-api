@@ -1,0 +1,440 @@
+openapi: 3.0.3
+info:
+  title: Leaderboard API
+  description: REST API for managing leaderboards with real-time rankings via Redis ZSET and durable score storage in PostgreSQL.
+  version: 1.0.0
+
+servers:
+  - url: http://localhost:8080
+    description: Local development
+
+tags:
+  - name: Boards
+    description: Leaderboard board management
+  - name: Scores
+    description: Score submission and ranking queries
+
+paths:
+  /boards:
+    post:
+      tags: [Boards]
+      summary: Create a board
+      description: Creates a new leaderboard. Optionally provide a reset schedule (interval-based). Board names must be unique.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBoardRequest'
+            examples:
+              simple:
+                summary: Board without schedule
+                value:
+                  name: "Global Rankings"
+                  description: "All-time leaderboard"
+              scheduled:
+                summary: Board with weekly reset
+                value:
+                  name: "Weekly Challenge"
+                  description: "Resets every 7 days"
+                  schedule:
+                    type: interval
+                    intervalSeconds: 604800
+      responses:
+        '201':
+          description: Board created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateBoardResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    get:
+      tags: [Boards]
+      summary: List all boards
+      description: Returns a list of all leaderboard boards ordered by creation time (newest first).
+      responses:
+        '200':
+          description: List of boards
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BoardListItem'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /boards/{boardId}:
+    get:
+      tags: [Boards]
+      summary: Get a board
+      description: Returns full details of a single board including schedule and next reset time.
+      parameters:
+        - $ref: '#/components/parameters/boardId'
+      responses:
+        '200':
+          description: Board details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GetBoardResponse'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /boards/{boardId}/scores:
+    post:
+      tags: [Scores]
+      summary: Set a user's score
+      description: |
+        Submits or updates a user's score on a board.
+        - Writes to Redis ZSET for real-time ranking.
+        - Writes to PostgreSQL for durability.
+        - Tie-breaking: equal scores are ranked by who achieved the score first (earlier timestamp = higher rank).
+        - Returns the user's current rank (1-based) after submission.
+      parameters:
+        - $ref: '#/components/parameters/boardId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetScoreRequest'
+            example:
+              userId: "user_42"
+              score: 9500
+      responses:
+        '200':
+          description: Score set successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SetScoreResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+    get:
+      tags: [Scores]
+      summary: Get top N scores
+      description: |
+        Returns the top N users on a board, ordered by rank (1 = highest score).
+        Equal scores are tie-broken by who submitted first.
+        `n` is clamped to [1, 1000].
+      parameters:
+        - $ref: '#/components/parameters/boardId'
+        - name: n
+          in: query
+          description: Number of top scores to return (default 10, max 1000)
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 10
+          example: 10
+      responses:
+        '200':
+          description: Top N scores
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/ScoreItem'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /boards/{boardId}/scores/{userId}/surroundings:
+    get:
+      tags: [Scores]
+      summary: Get surroundings of a user
+      description: |
+        Returns the target user's score plus the `n` users ranked immediately above and below them.
+        Useful for showing a user their position in context of nearby competitors.
+        The window is clamped to board boundaries (no out-of-bounds entries).
+      parameters:
+        - $ref: '#/components/parameters/boardId'
+        - $ref: '#/components/parameters/userId'
+        - name: n
+          in: query
+          description: Number of entries to return above and below the user (default 5)
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            default: 5
+          example: 3
+      responses:
+        '200':
+          description: Surroundings returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SurroundingsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /boards/{boardId}/mock:
+    post:
+      tags: [Scores]
+      summary: Populate board with mock data
+      description: |
+        Generates `n` fake users (`user_0` … `user_n-1`) with random scores in [0, 10000).
+        Useful for development and testing. `n` is capped at 10000.
+      parameters:
+        - $ref: '#/components/parameters/boardId'
+        - name: n
+          in: query
+          description: Number of mock users to generate (default 100, max 10000)
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+            default: 100
+          example: 50
+      responses:
+        '200':
+          description: Mock data populated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  populated:
+                    type: integer
+                    description: Number of users generated
+                    example: 50
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+components:
+  parameters:
+    boardId:
+      name: boardId
+      in: path
+      required: true
+      description: Unique board identifier (UUID)
+      schema:
+        type: string
+        format: uuid
+      example: "550e8400-e29b-41d4-a716-446655440000"
+
+    userId:
+      name: userId
+      in: path
+      required: true
+      description: Unique user identifier
+      schema:
+        type: string
+      example: "user_42"
+
+  schemas:
+    Schedule:
+      type: object
+      required: [type, intervalSeconds]
+      properties:
+        type:
+          type: string
+          enum: [interval]
+          description: Schedule type. Currently only `interval` is supported.
+          example: interval
+        intervalSeconds:
+          type: integer
+          minimum: 1
+          description: Reset interval in seconds
+          example: 604800
+
+    CreateBoardRequest:
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+          minLength: 1
+          description: Unique board name
+          example: "Weekly Challenge"
+        description:
+          type: string
+          description: Optional board description
+          example: "Resets every Monday"
+        schedule:
+          $ref: '#/components/schemas/Schedule'
+
+    CreateBoardResponse:
+      type: object
+      properties:
+        boardId:
+          type: string
+          format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        name:
+          type: string
+          example: "Weekly Challenge"
+        description:
+          type: string
+          example: "Resets every Monday"
+        schedule:
+          $ref: '#/components/schemas/Schedule'
+
+    BoardListItem:
+      type: object
+      properties:
+        boardId:
+          type: string
+          format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        name:
+          type: string
+          example: "Weekly Challenge"
+
+    GetBoardResponse:
+      type: object
+      properties:
+        boardId:
+          type: string
+          format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        name:
+          type: string
+          example: "Weekly Challenge"
+        description:
+          type: string
+          example: "Resets every Monday"
+        createdAt:
+          type: string
+          format: date-time
+          example: "2026-03-25T10:00:00Z"
+        schedule:
+          $ref: '#/components/schemas/Schedule'
+        nextResetAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Next scheduled reset time (null if no schedule)
+          example: "2026-03-30T00:00:00Z"
+
+    SetScoreRequest:
+      type: object
+      required: [userId, score]
+      properties:
+        userId:
+          type: string
+          minLength: 1
+          description: Unique user identifier
+          example: "user_42"
+        score:
+          type: integer
+          format: int64
+          description: Game score (non-negative integer)
+          example: 9500
+
+    SetScoreResponse:
+      type: object
+      properties:
+        boardId:
+          type: string
+          format: uuid
+          example: "550e8400-e29b-41d4-a716-446655440000"
+        userId:
+          type: string
+          example: "user_42"
+        score:
+          type: integer
+          format: int64
+          example: 9500
+
+    ScoreItem:
+      type: object
+      properties:
+        userId:
+          type: string
+          example: "user_42"
+        score:
+          type: integer
+          format: int64
+          example: 9500
+
+    SurroundingsResponse:
+      type: object
+      properties:
+        user:
+          $ref: '#/components/schemas/ScoreItem'
+        above:
+          type: array
+          description: Users ranked above the target user (ordered closest to furthest)
+          items:
+            $ref: '#/components/schemas/ScoreItem'
+        below:
+          type: array
+          description: Users ranked below the target user (ordered closest to furthest)
+          items:
+            $ref: '#/components/schemas/ScoreItem'
+
+    ErrorResponse:
+      type: object
+      properties:
+        error:
+          type: string
+          description: Human-readable error message
+          example: "board not found"
+
+  responses:
+    BadRequest:
+      description: Invalid request parameters or body
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: "invalid argument"
+
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: "board not found"
+
+    Conflict:
+      description: Resource already exists
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: "board already exists"
+
+    InternalError:
+      description: Unexpected server error
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error: "internal server error"
